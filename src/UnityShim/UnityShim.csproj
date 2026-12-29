@@ -1,0 +1,8 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup><TargetFramework>net46</TargetFramework><LangVersion>latest</LangVersion><DebugType>none</DebugType><PathMap>$(MSBuildProjectDirectory)=.</PathMap><AssemblyName>UnityShim</AssemblyName><NoWarn>CS0436;CS0626</NoWarn>
+  <M>..\..\game\Wanba Warriors_Data\Managed</M></PropertyGroup>
+  <ItemGroup>
+    <PackageReference Include="Microsoft.NETFramework.ReferenceAssemblies" Version="1.0.3" PrivateAssets="all" />
+    <Reference Include="$(M)\UnityEngine.CoreModule.dll" Private="false" />
+  </ItemGroup>
+</Project>

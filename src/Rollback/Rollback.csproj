@@ -1,0 +1,23 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net46</TargetFramework>
+    <LangVersion>latest</LangVersion>
+    <DebugType>none</DebugType><PathMap>$(MSBuildProjectDirectory)=.</PathMap><AssemblyName>WanbaRollback</AssemblyName>
+    <EnableDefaultCompileItems>true</EnableDefaultCompileItems>
+    <GameDir>..\..\game</GameDir>
+    <M>$(GameDir)\Wanba Warriors_Data\Managed</M>
+    <SatelliteResourceLanguages>en</SatelliteResourceLanguages>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="..\RewindTest\Snapshot.cs;..\RewindTest\Sim.cs;..\RewindTest\Eng.cs" />
+    <PackageReference Include="Microsoft.NETFramework.ReferenceAssemblies" Version="1.0.3" PrivateAssets="all" />
+    <ProjectReference Include="..\UnityShim\UnityShim.csproj" Aliases="shim" />
+    <Reference Include="$(GameDir)\BepInEx\core\BepInEx.dll" Private="false" />
+    <Reference Include="$(GameDir)\BepInEx\core\0Harmony.dll" Private="false" />
+    <Reference Include="$(M)\Assembly-CSharp.dll" Private="false" />
+    <Reference Include="$(M)\Assembly-CSharp-firstpass.dll" Private="false" />
+    <Reference Include="$(M)\UnityEngine.dll" Private="false" />
+    <Reference Include="$(M)\UnityEngine.CoreModule.dll" Private="false" />
+    <Reference Include="$(M)\UnityEngine.Physics2DModule.dll" Private="false" />
+  </ItemGroup>
+</Project>
