@@ -23,7 +23,7 @@ static class SteamLink
     {
         var m = a3ftgBoot.CurrentGameModeType; if (m != GameModeType.OnlineServer && m != GameModeType.OnlineClient) return;
         if (!mutual || peer == 0 || Other() != peer) { Debug.Log("[Rollback] other player does not have the mod: normal netcode"); return; }
-        var s = a3ftgSteamP2pSession.Instance; Session.Cur = new Session(new SteamTransport(peer), s.IsServer, s.SelfId == s.LeftPeerId ? 0 : 1) { Seed = 1 };
+        var s = a3ftgSteamP2pSession.Instance; Session.Cur = new Session(new[] { new Link { Who = s.SelfId == s.LeftPeerId ? 1 : 0, Net = new SteamTransport(peer) } }, s.IsServer, s.SelfId == s.LeftPeerId ? 0 : 1, 2) { Seed = 1 };
         Debug.Log("[Rollback] rollback match, side " + Session.Cur.Side);
     }
 }

@@ -14,10 +14,11 @@ class Snapshot
         public Rigidbody2D R; public Vector2 P, V; public float Rot, W, G, M; public RigidbodyType2D BT; public bool Sim; public bool Con;
     }
     struct TrSnap { public Transform T; public Vector3 P, S; public Quaternion R; public bool Active; }
+    struct PartSnap { public GameObject G; public bool On; }
     struct ColliderSnap { public Collider2D C; public bool E; public Vector2 Off, Size; }
     struct JointSnap { public HingeJoint2D J; public bool E; }
 
-    public class Hier { public Rigidbody2D[] Bodies; public Transform[] Trs; public Collider2D[] Cols; public HingeJoint2D[] Joints; }
+    public class Hier { public Rigidbody2D[] Bodies; public Transform[] Trs; public Collider2D[] Cols; public HingeJoint2D[] Joints; public GameObject[] Parts; }
 
     static readonly Dictionary<Type, FieldInfo[]> fieldCache = new Dictionary<Type, FieldInfo[]>();
     static readonly Dictionary<Transform, Hier> hierCache = new Dictionary<Transform, Hier>();
@@ -31,6 +32,7 @@ class Snapshot
     readonly List<ColliderSnap> colliders = new List<ColliderSnap>();
     readonly List<JointSnap> joints = new List<JointSnap>();
     readonly HashSet<a3ftgProp> props = new HashSet<a3ftgProp>();
+    readonly List<PartSnap> parts = new List<PartSnap>();
     float gScale, mScale;
 
     class RefEq : IEqualityComparer<object>
@@ -101,6 +103,12 @@ class Snapshot
         trs.Add(new TrSnap { T = t, P = t.localPosition, R = t.localRotation, S = t.localScale, Active = t.gameObject.activeSelf });
     }
 
+    // Everything a fighter is built from, minus pooled effects that only visit. A death or skill may switch any of it off.
+    void AddParts(Transform root)
+    {
+        var h = GetHier(root); if (h.Parts == null) { var l = new List<GameObject>(); foreach (var t in root.GetComponentsInChildren<Transform>(true)) if (t != root && !t.GetComponentInParent<a3EffectObject>()) l.Add(t.gameObject); h.Parts = l.ToArray(); }
+        foreach (var g in h.Parts) if (g) parts.Add(new PartSnap { G = g, On = g.activeSelf });
+    }
     void AddRoot(Transform root)
     {
         var h = GetHier(root);
@@ -133,8 +141,8 @@ class Snapshot
             var p = p2pNetEntityManager.bio(i);
             foreach (var m in Sim.PawnComps(p)) s.Visit(m, true);
             s.Visit(p.Skill0, true); s.Visit(p.Skill1, true);
-            s.AddRoot(p.transform);
-            if (p.Weapon) { s.Visit(p.Weapon, true); s.AddRoot(p.Weapon.transform); }
+            s.AddRoot(p.transform); s.AddParts(p.transform);
+            if (p.Weapon) { s.Visit(p.Weapon, true); s.AddRoot(p.Weapon.transform); s.AddParts(p.Weapon.transform); }
             foreach (var kv in p.PropComp.PropDic) { s.props.Add(kv.Value); s.Visit(kv.Value, true); s.AddRoot(kv.Value.transform); }
         }
         return s;
@@ -168,6 +176,7 @@ class Snapshot
             else if (c.C is Array a) { for (int i = 0; i < c.A.Length; i++) a.SetValue(c.A[i], i); }
             else { var l = (IList)c.C; l.Clear(); foreach (var x in c.A) l.Add(x); }
         }
+        foreach (var g in parts) if (g.G && g.G.activeSelf != g.On) g.G.SetActive(g.On);
         foreach (var t in trs)
         {
             if (!t.T) continue;

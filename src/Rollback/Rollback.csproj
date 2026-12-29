@@ -19,5 +19,8 @@
     <Reference Include="$(M)\UnityEngine.dll" Private="false" />
     <Reference Include="$(M)\UnityEngine.CoreModule.dll" Private="false" />
     <Reference Include="$(M)\UnityEngine.Physics2DModule.dll" Private="false" />
+    <Reference Include="$(M)\UnityEngine.IMGUIModule.dll" Private="false" />
+    <Reference Include="$(M)\UnityEngine.TextRenderingModule.dll" Private="false" />
+    <Reference Include="$(M)\UnityEngine.InputLegacyModule.dll" Private="false" />
   </ItemGroup>
 </Project>

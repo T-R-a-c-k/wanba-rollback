@@ -29,11 +29,13 @@ class SteamTransport : ITransport
     readonly CSteamID peer; public SteamTransport(ulong id) { peer = new CSteamID(id); }
     public ulong Peer => peer.m_SteamID;
     public void Send(byte[] d) => SteamNetworking.SendP2PPacket(peer, d, (uint)d.Length, d.Length > 1150 ? EP2PSend.k_EP2PSendReliable : EP2PSend.k_EP2PSendUnreliableNoDelay, Channel);
-    public bool Recv(out byte[] d)
+    // One Steam channel carries everyone's packets, so sort them by sender.
+    static readonly Dictionary<ulong, Queue<byte[]>> box = new Dictionary<ulong, Queue<byte[]>>();
+    static void Pump()
     {
         while (SteamNetworking.IsP2PPacketAvailable(out var n, Channel))
-        { d = new byte[n]; if (SteamNetworking.ReadP2PPacket(d, n, out _, out var from, Channel) && from.m_SteamID == peer.m_SteamID) return true; }
-        d = null; return false;
+        { var d = new byte[n]; if (!SteamNetworking.ReadP2PPacket(d, n, out _, out var from, Channel)) continue; if (!box.TryGetValue(from.m_SteamID, out var q)) { if (box.Count > 32) box.Clear(); box[from.m_SteamID] = q = new Queue<byte[]>(); } q.Enqueue(d); if (q.Count > 400) q.Dequeue(); }
     }
+    public bool Recv(out byte[] d) { Pump(); if (box.TryGetValue(peer.m_SteamID, out var q) && q.Count > 0) { d = q.Dequeue(); return true; } d = null; return false; }
     public void Close() { }
 }

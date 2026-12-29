@@ -17,28 +17,37 @@ struct Inp : IEquatable<Inp>
     public Inp Predict() => new Inp { X = X, Y = Y, B = (byte)(B & 10) };
 }
 
+// One connection. The host has one per guest and passes everyone's inputs on; a guest only talks to the host.
+class Link
+{
+    public ITransport Net; public int Who; public readonly int[] Ack = { -1, -1, -1, -1 }; public int EvAck, RemF; public float Rtt = 50, RemAdv; public uint Stamp; public double StampAt, Heard; public bool Ready, Gone;
+    public readonly Dictionary<int, double> Sent = new Dictionary<int, double>();
+}
+
 class Session
 {
-    public const int Version = 1, Delay = 2, MaxRollback = 8;
+    public const int Version = 2, Delay = 2, MaxRollback = 8;
     public static Session Cur;
-    public readonly bool Host; public readonly int Side; readonly ITransport net; public Func<int, Inp> Script; public int Seed, StartHp;
-    public bool Started; public int F; int remoteUpTo = -1, peerAck = -1, localUpTo = -1, momentTicks, settle;
-    readonly Dictionary<int, Inp> local = new Dictionary<int, Inp>(), remote = new Dictionary<int, Inp>(), used = new Dictionary<int, Inp>();
+    public readonly bool Host, Teams; public readonly int Side, Me, Players; readonly Link[] links; public bool Room, Failed; readonly int[] upTo = { -1, -1, -1, -1 }, goneAt = { int.MaxValue, int.MaxValue, int.MaxValue, int.MaxValue }; public Func<int, Inp> Script; public int Seed, StartHp;
+    public bool Started; public int F; int momentTicks, settle; int remoteUpTo { get { int m = int.MaxValue; for (int p = 0; p < Players; p++) if (p != Me) m = Math.Min(m, upTo[p]); return m; } }
+    static Dictionary<int, Inp>[] Four() => new[] { new Dictionary<int, Inp>(), new Dictionary<int, Inp>(), new Dictionary<int, Inp>(), new Dictionary<int, Inp>() };
+    readonly Dictionary<int, Inp>[] ins = Four(), used = Four();
     class Saved { public Snapshot S; public int T0, T1; }
     readonly SortedDictionary<int, Saved> saves = new SortedDictionary<int, Saved>();
     readonly Dictionary<int, byte[]> cores = new Dictionary<int, byte[]>(), hostCores = new Dictionary<int, byte[]>();
-    ushort token; int t0, t1, lastCoreSent, epoch; bool peerReady; int badFrom = int.MaxValue; Inp curL, curR;
-    float remAdv; int remF; readonly Stopwatch clock = Stopwatch.StartNew(); uint peerStamp; double peerStampAt; public float Rtt = 50; double lastHeard; int tick;
+    ushort token; int t0, t1, lastCoreSent, epoch; int badFrom = int.MaxValue; readonly Inp[] cur = new Inp[4];
+    readonly Stopwatch clock = Stopwatch.StartNew(); double readySince = -1; int tick; public float Rtt { get { float m = 0; foreach (var l in links) m = Math.Max(m, l.Rtt); return m; } }
     Inp latch; Vector2 stick;
     static readonly System.Reflection.FieldInfo zq = AccessTools.Field(typeof(TimeScaleTreeNode), "zq"), vw = AccessTools.Field(typeof(p2pWorldServer), "vw");
     static readonly System.Reflection.MethodInfo place = AccessTools.Method(typeof(a3ftgPawn), "cbj");
     // stats
     public int Rollbacks, MaxDepth, Stalls, Skips, Corrections, Structural, Resims, Moments, Spawns; public readonly List<double> TickMs = new List<double>(); public string Log = ""; public readonly SortedDictionary<int, string> Final = new SortedDictionary<int, string>();
 
-    public Session(ITransport n, bool host, int side) 
+    // Two players: one per side, two fighters each in turn. Four: fighters 0 and 1 (left) against 2 and 3 (right), all at once.
+    public Session(Link[] l, bool host, int me, int players)
     {
-        net = n; Host = host; Side = side; Sim.Mode = 2; uint h = 17; // identifies this match, so packets of the previous or next one are ignored
-        for (int i = 0; i < 4; i++) { var d = p2pNetEntityManager.bio(i).Data; h = Sim.H(h * 31 + (uint)(d.TypeId * 64 + d.RandomSeed)); }
+        links = l; Host = host; Me = me; Players = players; Teams = players == 4; Side = Teams ? me / 2 : me; Sim.Mode = 2; uint h = (uint)(17 + players); // identifies this match, so packets of the previous or next one are ignored
+        for (int i = 0; i < 4; i++) { var d = p2pNetEntityManager.bio(i).Data; h = Sim.H(h * 31 + (uint)(d.TypeId * 64 + d.RandomSeed)); } h = Sim.H(h + Stats.Hash());
         token = (ushort)h;
     }
     public bool Replaying; public int StepFrame;
@@ -56,13 +65,26 @@ class Session
         if (!Started)
         {
             bool ready = false; try { ready = p2pNetEntityManager.bio(0).IsBattleAlive && p2pNetEntityManager.bio(2).IsBattleAlive; } catch (NullReferenceException) { }
+            if (ready && Teams && !p2pNetEntityManager.bio(1).IsBattleAlive) { TeamRules.Activate(); ready = false; }
             settle = ready ? settle + 1 : 0; ready = settle > 40; // let the spawn animation finish before the clock starts
-            if (tick % 6 == 0) Hello(ready); if (!ready || !peerReady) return;
+            double t = clock.Elapsed.TotalSeconds; if (ready && readySince < 0) readySince = t;
+            if (Room && Host && ready && t - readySince > Patience) foreach (var k in links) if (!k.Ready && !k.Gone) Drop(k); // never finished loading
+            if (Room && !Host && t - Math.Max(links[0].Heard, 20) > 40) Failed = true;
+            bool all = ready && links.All(k => k.Ready || k.Gone); if (tick % 6 == 0) Hello(Host ? all : ready); if (!all) return;
             Begin();
         }
+        if (Room && !over) foreach (var k in links) if (!k.Gone && clock.Elapsed.TotalSeconds - k.Heard > 10) { if (Host) Drop(k); else Failed = true; }
+        foreach (var k in links) if (Host && k.Gone) while (upTo[k.Who] < F + Delay) Got(k.Who, upTo[k.Who] + 1, default(Inp));
         if (!over && Settled == F && (Pl(0).bhv() || Pl(1).bhv())) over = true;
         var sw = Stopwatch.StartNew(); Advance(); double ms = sw.Elapsed.TotalMilliseconds; TickMs.Add(ms);
         PushEvents(); SendInputs(); if (tick % 20 == 0) DumpCheck(-1); a3ftgBattleCamera.Instance.box();
+    }
+    IEnumerable<int> Starters => Teams ? new[] { 0, 1, 2, 3 } : new[] { 0, 2 };
+    // Host: a player who left. Their inputs are empty from here on and their fighters are knocked out, so the others can finish.
+    void Drop(Link k) { k.Gone = true; goneAt[k.Who] = upTo[k.Who] + 1; Log += "\n  player " + k.Who + " left at f" + F; }
+    void Got(int p, int f, Inp i)
+    {
+        if (f != upTo[p] + 1) return; ins[p][f] = i; upTo[p] = f; if (f < F && used[p].TryGetValue(f, out var u) && !u.Equals(i)) badFrom = Math.Min(badFrom, f);
     }
 
     void Begin()
@@ -71,17 +93,17 @@ class Session
         p2pWorldServer.Instance.bjr();
         foreach (var n in Nodes()) { zq.SetValue(n, 0f); if (!Snapshot.ExtraRoots.Contains(n)) Snapshot.ExtraRoots.Add(n); }
         a3ftgEventManager.Instance.bun(); a3ftgMomentDirector.Instance.ResetMomentState();
-        foreach (int i in new[] { 0, 2 }) ResetPawn(p2pNetEntityManager.bio(i));
-        for (int f = 0; f < Delay; f++) { local[f] = remote[f] = default(Inp); } localUpTo = remoteUpTo = Delay - 1;
-        if (StartHp > 0) for (int i = 0; i < 4; i += 2) p2pNetEntityManager.bio(i).NumericalComp.CurrentHp = StartHp;
-        Sim.Canonicalize(null); Save(0); cores[0] = Core.Write(); if (DumpTo != null) dumps[0] = Snapshot.Take().Dump(); lastHeard = clock.Elapsed.TotalSeconds;
+        foreach (int i in Starters) ResetPawn(p2pNetEntityManager.bio(i));
+        for (int p = 0; p < Players; p++) { for (int f = 0; f < Delay; f++) ins[p][f] = default(Inp); upTo[p] = Delay - 1; }
+        if (StartHp > 0) foreach (int i in Starters) p2pNetEntityManager.bio(i).NumericalComp.CurrentHp = StartHp;
+        Sim.Canonicalize(null); Save(0); cores[0] = Core.Write(); if (DumpTo != null) dumps[0] = Snapshot.Take().Dump(); Log += "\n  start x " + string.Join(" ", Enumerable.Range(0, 4).Select(i => p2pNetEntityManager.bio(i).transform.position.x.ToString("0.0")).ToArray()); foreach (var k in links) k.Heard = clock.Elapsed.TotalSeconds;
     }
     static TimeScaleTreeNode[] Nodes() => new[] { TimeScaleTree.Instance.General, TimeScaleTree.Instance.Moment };
     static void ResetPawn(a3ftgPawn p)
     {
         p.transform.localScale = Vector3.one; p.Weapon.transform.localScale = Vector3.one; p.WeaponRigidbody.isKinematic = false;
         p.Weapon.transform.rotation = Quaternion.Euler(0, 0, p.LeftOrRight ? 45 : 135); p.WeaponRigidbody.rotation = p.LeftOrRight ? 45 : 135;
-        place.Invoke(p, new object[] { a3ftgGame.Instance.BattleView.cwq(p.Team).SpawnSocket.position }); p.Weapon.transform.position = p.Hands.position; p.WeaponRigidbody.position = p.Hands.position; p.cdl();
+        place.Invoke(p, new object[] { a3ftgGame.Instance.BattleView.cwq(p.Team).SpawnSocket.position + TeamRules.Offset(p) }); p.Weapon.transform.position = p.Hands.position; p.WeaponRigidbody.position = p.Hands.position; p.cdl();
     }
 
     void Advance()
@@ -94,7 +116,7 @@ class Session
         {
             // Cinematics and new fighters only start once both players' inputs up to here are known. The picture is frozen anyway.
             if (!Confirmed || !Verified) { Stalls++; return; }
-            if (moment) { momentTicks++; stepKey = Key(F, momentTicks); Step(default(Inp), default(Inp)); if (a3ftgMomentDirector.Instance.InMoment) return; Log += "\n  cinematic f" + F + " ticks " + momentTicks; }
+            if (moment) { momentTicks++; stepKey = Key(F, momentTicks); Array.Clear(cur, 0, 4); Step(); if (a3ftgMomentDirector.Instance.InMoment) return; Log += "\n  cinematic f" + F + " ticks " + momentTicks; }
             else for (int s = 0; s < 2; s++) if ((s == 0 ? t0 : t1) >= 94) { if (s == 0) t0 = 0; else t1 = 0; Pl(s).bhj(); Pl(s).bhh(false); ResetPawn(Pl(s).CurrentBattlePawn); if (StartHp > 0) Pl(s).CurrentBattlePawn.NumericalComp.CurrentHp = StartHp; Spawns++; }
             FinishHalt(); return;
         }
@@ -106,20 +128,28 @@ class Session
             vw.SetValue(p2pWorldServer.Instance, F); a3ftgEventManager.Instance.bun(); Sim.Canonicalize(null);
             epoch = F; saves.Clear(); Save(F); cores[F] = Core.Write();
     }
+    float Adv(Link k) => F - (k.RemF + k.Rtt * .06f / 2);
     void AdvanceNormal()
     {
         if (!over && F - 1 - remoteUpTo >= MaxRollback) { Stalls++; return; }
-        float adv = F - (remF + Rtt * .06f / 2); if (!over && tick % 10 == 0 && (adv - remAdv) / 2 >= 1) { Skips++; return; }
+        if (!over && tick % 10 == 0 && links.Any(k => !k.Gone && (Adv(k) - k.RemAdv) / 2 >= 1)) { Skips++; return; }
         ReadLocal(); Save(F); Sim1(F); F++; Prune();
     }
 
     // --- host-decided events. A step's key is its frame plus either the cinematic tick or 9999 for the normal step.
     readonly SortedDictionary<long, byte[]> applied = new SortedDictionary<long, byte[]>(); readonly Dictionary<long, byte[]> hostEv = new Dictionary<long, byte[]>();
-    class Entry { public long Key; public byte[] D; public double Sent = -1; } readonly Dictionary<int, Entry> early = new Dictionary<int, Entry>();
-    readonly List<Entry> log = new List<Entry>(); long pushed = -1, stepKey, evKey = -1; int evHave, evAck; public int EventFixes, Lost, CutShort;
+    class Entry { public long Key; public byte[] D; } readonly Dictionary<int, Entry> early = new Dictionary<int, Entry>();
+    readonly List<Entry> log = new List<Entry>(); long pushed = -1, stepKey, evKey = -1; int evHave; public int EventFixes, Lost, CutShort;
     static long Key(int f, int moment) => f * 10000L + (moment > 0 ? moment : 9999);
     public void OnEvents(List<WanGodEvent> a, List<PawnEvent> b)
     {
+        if (Host && !a3ftgMomentDirector.Instance.InMoment)
+            for (int i = 0; i < 4; i++)
+            {
+                // The game shows one cinematic per step, so a second knockout in the same step gets lost: ask again until it happens.
+                var p = p2pNetEntityManager.bio(i); if (!p.IsBattleAlive || !(Teams && p.NumericalComp.CurrentHp + p.NumericalComp.CurrentShield <= 0 || goneAt[Teams ? i : i / 2] <= StepFrame)) continue;
+                if (!b.Any(e => e.xd == i && e.cbc == PawnEventType.DieMoment)) b.Add(new PawnEvent { xd = i, cbc = PawnEventType.DieMoment });
+            }
         var d = Events.Pack(a, b); if (!Host && hostEv.TryGetValue(stepKey, out var h))
         {
             // Projectile ids are handed out by a counter; keep it in step with what the host really created.
@@ -149,18 +179,17 @@ class Session
 
     void ReadLocal()
     {
-        while (localUpTo < F + Delay) { int f = ++localUpTo; if (Script != null) local[f] = Script(f); else { local[f] = latch; latch.B &= 10; } }
+        while (upTo[Me] < F + Delay) { int f = ++upTo[Me]; if (Script != null) ins[Me][f] = Script(f); else { ins[Me][f] = latch; latch.B &= 10; } }
     }
-    Inp Remote(int f)
+    Inp Input(int p, int f)
     {
-        if (remote.TryGetValue(f, out var r)) return r;
-        return remote.TryGetValue(remoteUpTo, out r) ? r.Predict() : default(Inp);
+        if (ins[p].TryGetValue(f, out var r)) return r;
+        return ins[p].TryGetValue(upTo[p], out r) ? r.Predict() : default(Inp);
     }
     void Sim1(int f)
     {
-        var r = Remote(f); used[f] = r; StepFrame = f; stepKey = Key(f, 0); Fx.Begin(f); var l = local[f];
-        Step(Side == 0 ? l : r, Side == 0 ? r : l);
-        for (int s = 0; s < 2; s++) if (Pl(s).CurrentState == a3ftgPlayer.State.FirstPawnFight && Pl(s).bhw() && !a3ftgMomentDirector.Instance.InMoment) { if (s == 0) t0++; else t1++; }
+        for (int p = 0; p < Players; p++) used[p][f] = cur[p] = Input(p, f); StepFrame = f; stepKey = Key(f, 0); Fx.Begin(f); Step();
+        if (!Teams) for (int s = 0; s < 2; s++) if (Pl(s).CurrentState == a3ftgPlayer.State.FirstPawnFight && Pl(s).bhw() && !a3ftgMomentDirector.Instance.InMoment) { if (s == 0) t0++; else t1++; }
         Fx.EndFrame(Replaying); cores[f + 1] = Core.Write(); if (DumpTo != null) dumps[f + 1] = Snapshot.Take().Dump();
     }
     // Debug only: on the first mismatch, both sides write their full state for the frames around it.
@@ -194,23 +223,23 @@ class Session
         finally { Replaying = false; }
     }
 
-    void Step(Inp l, Inp r)
+    void Step()
     {
         Sim.Running = true; var sw = Stopwatch.StartNew();
         try
         {
-            curL = l; curR = r;
             Touch.Prev.Clear(); Touch.Prev.UnionWith(Touch.Cur); Touch.Cur.Clear();
             var md = a3ftgMomentDirector.Instance; bool m = md.InMoment;
             TimeScaleTree.MomentScale = 1; TimeScaleTree.GeneralScale = m ? (md.InDieMoment ? .1f : 0f) : 1f;
             foreach (var n in Nodes()) zq.SetValue(n, (float)zq.GetValue(n) + n.Scale01 * Time.fixedDeltaTime);
             var w = p2pWorldServer.Instance; Sim.FU(w); UnityEngine.Random.InitState((int)Sim.H((uint)(w.ServerFrame * 7 + Seed)));
-            PinCorpses(); Pl(0).bhl(Pl(1)); Pl(1).bhl(Pl(0));
-            if (m) w.bju(false); else w.bjv(false);
+            PinCorpses(); Stats.BeforeStep(); if (Teams) TeamRules.BeforeStep(); else { Pl(0).bhl(Pl(1)); Pl(1).bhl(Pl(0)); }
+            // Like the game itself, carry on if a skill fails: a guest gets corrected by the host, and nobody freezes.
+            try { if (m) w.bju(false); else w.bjv(false); } catch (Exception e) { a3ftgEventManager.Instance.bun(); Plugin.StepError(e); }
             for (int i = 0; i < 4; i++)
             {
                 var p = p2pNetEntityManager.bio(i); Sim.FU(p); Sim.FU(p.PresentComp); Sim.FU(p.Weapon);
-                foreach (var pr in new List<a3ftgProp>(p.PropComp.PropDic.Values)) Sim.FU(pr);
+                Stats.By = p; foreach (var pr in new List<a3ftgProp>(p.PropComp.PropDic.Values)) Sim.FU(pr); Stats.By = null;
             }
             Sim.FU(p2pNetEntityManager.biv()); Sim.Canonicalize(null);
         }
@@ -224,8 +253,14 @@ class Session
     }
     public void Inputs(out PawnBufferedInput a, out PawnBufferedInput b)
     {
-        bool m = a3ftgMomentDirector.Instance.InMoment; var l = p2pNetEntityManager.biu(true); var r = p2pNetEntityManager.biu(false);
-        a = curL.To(l ? l.InstanceId : m ? 0 : -1); b = curR.To(r ? r.InstanceId : m ? 2 : -1);
+        bool m = a3ftgMomentDirector.Instance.InMoment;
+        if (Teams)
+        {
+            foreach (int i in new[] { 1, 3 }) { var q = p2pNetEntityManager.bio(i); var x = cur[i].To(i); if (m) q.ccb(x.uu); else if (q.IsBattleAlive) q.cca(x.uu, x.uv, x.uw, x.ux, x.uy); }
+            a = cur[0].To(m || p2pNetEntityManager.bio(0).IsBattleAlive ? 0 : -1); b = cur[2].To(m || p2pNetEntityManager.bio(2).IsBattleAlive ? 2 : -1); return;
+        }
+        var l = p2pNetEntityManager.biu(true); var r = p2pNetEntityManager.biu(false);
+        a = cur[0].To(l ? l.InstanceId : m ? 0 : -1); b = cur[1].To(r ? r.InstanceId : m ? 2 : -1);
     }
 
     public double SaveMs, LoadMs, StepMs; public int SaveN, LoadN, StepN;
@@ -235,7 +270,7 @@ class Session
         while (saves.Count > 40) saves.Remove(saves.Keys.First());
         int c = Settled;
         for (int f = lastFinal + 1; f <= c; f++) if (cores.TryGetValue(f, out var k)) { if (f % 10 == 0) Final[f] = Hash(k); lastFinal = f; if (Host && (f % 10 == 0 || f - epoch <= 3) && f > lastCoreSent) { lastCoreSent = f; SendCore(f, k); } }
-        if (F % 60 == 0) foreach (var d in new IDictionary[] { local, remote, used, cores, hostCores }) foreach (var o in d.Keys.Cast<int>().Where(x => x < F - 90).ToList()) d.Remove(o);
+        if (F % 60 == 0) foreach (var d in ins.Concat(used).Cast<IDictionary>().Concat(new IDictionary[] { cores, hostCores })) foreach (var o in d.Keys.Cast<int>().Where(x => x < F - 90).ToList()) d.Remove(o);
     }
     // Newest frame that can no longer change. Frame F itself is still open while a cinematic or spawn is pending on it.
     int Settled => Math.Min(over ? F : remoteUpTo + 1, Halted ? F - 1 : F);
@@ -244,7 +279,7 @@ class Session
     {
         // hp/st/etc of each fighter plus rounded positions: readable, and tolerant of last-digit noise
         var x = new BinaryReader(new MemoryStream(b)); string s = "";
-        for (int i = 0; i < 4; i++) { int st = x.ReadByte(); s += st; if (st < 3) { s += ";"; continue; } for (int k = 0; k < 6; k++) s += "," + x.ReadInt32(); x.ReadInt16(); for (int k = 0; k < 12; k++) { float v = x.ReadSingle(); if (k % 6 < 2) s += "," + v.ToString("0.00"); } x.ReadInt32(); int c = x.ReadByte(); s += "," + c + ";"; for (int k = 0; k < c; k++) { x.ReadBytes(11); if (x.ReadBoolean()) x.ReadBytes(24); } }
+        for (int i = 0; i < 4; i++) { int st = x.ReadByte(); s += st; if (st < 3) { s += ";"; continue; } for (int k = 0; k < 6; k++) s += "," + x.ReadInt32(); x.ReadInt16(); x.ReadByte(); for (int k = 0; k < 12; k++) { float v = x.ReadSingle(); if (k % 6 < 2) s += "," + v.ToString("0.00"); } x.ReadInt32(); int c = x.ReadByte(); s += "," + c + ";"; for (int k = 0; k < c; k++) { x.ReadBytes(11); if (x.ReadBoolean()) x.ReadBytes(24); } }
         return s;
     }
 
@@ -268,53 +303,81 @@ class Session
     }
 
     // --- wire format
-    void Hello(bool ready) { net.Send(new[] { (byte)'H', (byte)token, (byte)(token >> 8), (byte)Version, (byte)(ready ? 1 : 0) }); }
-    void SendInputs()
+    void Send(byte[] d) { foreach (var k in links) if (!k.Gone) k.Net.Send(d); }
+    void Hello(bool ready) { Send(new[] { (byte)'H', (byte)token, (byte)(token >> 8), (byte)Version, (byte)(ready ? 1 : 0) }); }
+    // Guests also send their own inputs straight to each other, which saves the trip through the host. Whatever gets lost here still arrives that way.
+    public Dictionary<int, ITransport> Direct = new Dictionary<int, ITransport>();
+    void SendDirect()
     {
-        var ms = new MemoryStream(); var w = new BinaryWriter(ms); w.Write((byte)'I'); w.Write(token); w.Write(F); w.Write(F - (remF + Rtt * .06f / 2));
-        w.Write((uint)clock.ElapsedMilliseconds); w.Write(peerStamp); w.Write((ushort)Math.Min(60000, clock.Elapsed.TotalMilliseconds - peerStampAt));
-        w.Write(remoteUpTo); int s = Math.Max(peerAck + 1, localUpTo - 60); w.Write(s); w.Write((byte)(localUpTo - s + 1));
-        for (int f = s; f <= localUpTo; f++) { var i = local[f]; w.Write(i.X); w.Write(i.Y); w.Write(i.B); }
-        w.Write(evHave); int room = 850; double now = clock.Elapsed.TotalMilliseconds; var pick = new List<int>(); // new entries, plus those whose receipt is overdue
-        for (int e = evAck; e < log.Count && pick.Count < 200; e++) { var g = log[e]; if (g.Sent >= 0 && now - g.Sent < Rtt * 1.25 + 35) continue; if (pick.Count > 0 && room < g.D.Length + 12) break; room -= g.D.Length + 12; g.Sent = now; pick.Add(e); }
+        if (Direct.Count == 0) return; var ms = new MemoryStream(); var w = new BinaryWriter(ms); int s = Math.Max(0, upTo[Me] - 15); w.Write((byte)'D'); w.Write(token); w.Write((byte)Me); w.Write(s); w.Write((byte)(upTo[Me] - s + 1));
+        for (int f = s; f <= upTo[Me]; f++) { var i = ins[Me][f]; w.Write(i.X); w.Write(i.Y); w.Write(i.B); } var d = ms.ToArray(); foreach (var t in Direct.Values) t.Send(d);
+    }
+    void ReceiveDirect()
+    {
+        foreach (var kv in Direct) while (kv.Value.Recv(out var d))
+        {
+            if (!Started || d.Length < 9 || d[0] != 'D') continue; var r = new BinaryReader(new MemoryStream(d)); r.ReadByte(); if (r.ReadUInt16() != token || r.ReadByte() != kv.Key) continue;
+            int s = r.ReadInt32(), n = r.ReadByte(); if (d.Length < 9 + n * 3) continue; for (int f = s; f < s + n; f++) Got(kv.Key, f, new Inp { X = r.ReadSByte(), Y = r.ReadSByte(), B = r.ReadByte() });
+        }
+    }
+    void SendInputs() { foreach (var k in links) if (!k.Gone) SendInputs(k); SendDirect(); }
+    void SendInputs(Link k)
+    {
+        var ms = new MemoryStream(); var w = new BinaryWriter(ms); double now = clock.Elapsed.TotalMilliseconds; w.Write((byte)'I'); w.Write(token); w.Write(F); w.Write(Adv(k));
+        w.Write((uint)clock.ElapsedMilliseconds); w.Write(k.Stamp); w.Write((ushort)Math.Min(60000, now - k.StampAt));
+        for (int p = 0; p < Players; p++) w.Write(upTo[p]);
+        for (int p = 0; p < Players; p++)
+        {
+            if (Host ? p == k.Who : p != Me) continue; // each side only sends what the other cannot know
+            int s = Math.Max(k.Ack[p] + 1, upTo[p] - 60), n = Math.Max(0, Math.Min(Players > 2 ? 40 : 61, upTo[p] - s + 1)); // the other side may already have more than we do
+            w.Write((byte)p); w.Write(s); w.Write((byte)n);
+            for (int f = s; f < s + n; f++) { var i = ins[p][f]; w.Write(i.X); w.Write(i.Y); w.Write(i.B); }
+        }
+        w.Write((byte)255); w.Write(evHave);
+        int room = 1050 - (int)ms.Length; var pick = new List<int>(); // new entries, plus those whose receipt is overdue
+        for (int e = k.EvAck; e < log.Count && pick.Count < 200; e++) { var g = log[e]; if (k.Sent.TryGetValue(e, out double t) && now - t < k.Rtt * 1.25 + 35) continue; if (pick.Count > 0 && room < g.D.Length + 12) break; room -= g.D.Length + 12; k.Sent[e] = now; pick.Add(e); }
         w.Write((byte)pick.Count);
         foreach (int e in pick) { w.Write(e); w.Write((int)(log[e].Key / 10000)); w.Write((ushort)(log[e].Key % 10000)); w.Write((ushort)log[e].D.Length); w.Write(log[e].D); }
-        net.Send(ms.ToArray());
+        k.Net.Send(ms.ToArray());
     }
-    void SendCore(int f, byte[] k) { var ms = new MemoryStream(); var w = new BinaryWriter(ms); w.Write((byte)'C'); w.Write(token); w.Write(f); w.Write(k); net.Send(ms.ToArray()); }
-    public double Silence => clock.Elapsed.TotalSeconds - lastHeard;
-    void Receive()
+    void SendCore(int f, byte[] c) { var ms = new MemoryStream(); var w = new BinaryWriter(ms); w.Write((byte)'C'); w.Write(token); w.Write(f); w.Write(c); Send(ms.ToArray()); }
+    void Receive() { ReceiveDirect(); foreach (var k in links) if (!k.Gone) while (k.Net.Recv(out var d)) try { Receive(k, d); } catch (EndOfStreamException) { Broken++; } }
+    public int Broken; public static int Patience = 45;
+    void Receive(Link k, byte[] d)
     {
-        while (net.Recv(out var d))
+        if (d.Length < 3) return; var r = new BinaryReader(new MemoryStream(d)); char t = (char)r.ReadByte(); if (r.ReadUInt16() != token) return; k.Heard = clock.Elapsed.TotalSeconds;
+        if (t == 'Q') { if (over || closing == this) return; if (Host) Drop(k); else Failed = true; }
+        else if (t == 'H') { if (r.ReadByte() == Version && r.ReadByte() == 1) k.Ready = true; }
+        else if (t == 'C' && !Host) { int f = r.ReadInt32(); hostCores[f] = r.ReadBytes(d.Length - 7); }
+        else if (t == 'I')
         {
-            if (d.Length < 5) continue; var r = new BinaryReader(new MemoryStream(d)); char t = (char)r.ReadByte(); if (r.ReadUInt16() != token) continue; lastHeard = clock.Elapsed.TotalSeconds;
-            if (t == 'H') { if (r.ReadByte() == Version && r.ReadByte() == 1) peerReady = true; }
-            else if (t == 'C' && !Host) { int f = r.ReadInt32(); hostCores[f] = r.ReadBytes(d.Length - 7); }
-            else if (t == 'I')
+            k.Ready = true; if (!Started) return;
+            int rf = r.ReadInt32(); float ra = r.ReadSingle(); uint st = r.ReadUInt32(), echo = r.ReadUInt32(); int hold = r.ReadUInt16();
+            if (rf >= k.RemF) { k.RemF = rf; k.RemAdv = ra; } if (st > k.Stamp) { k.Stamp = st; k.StampAt = clock.Elapsed.TotalMilliseconds; }
+            if (echo > 0) k.Rtt = Mathf.Lerp(k.Rtt, Math.Max(0, clock.ElapsedMilliseconds - echo - hold), .05f);
+            for (int p = 0; p < Players; p++) k.Ack[p] = Math.Max(k.Ack[p], r.ReadInt32());
+            for (int p; (p = r.ReadByte()) != 255;)
             {
-                peerReady = true; if (!Started) continue;
-                int rf = r.ReadInt32(); float ra = r.ReadSingle(); uint st = r.ReadUInt32(), echo = r.ReadUInt32(); int hold = r.ReadUInt16(); int ack = r.ReadInt32();
-                if (rf >= remF) { remF = rf; remAdv = ra; } if (st > peerStamp) { peerStamp = st; peerStampAt = clock.Elapsed.TotalMilliseconds; }
-                if (echo > 0) Rtt = Mathf.Lerp(Rtt, Math.Max(0, clock.ElapsedMilliseconds - echo - hold), .05f);
-                peerAck = Math.Max(peerAck, ack); int s = r.ReadInt32(), n = r.ReadByte();
-                for (int f = s; f < s + n; f++)
-                {
-                    var i = new Inp { X = r.ReadSByte(), Y = r.ReadSByte(), B = r.ReadByte() }; if (f != remoteUpTo + 1) continue;
-                    remote[f] = i; remoteUpTo = f; if (f < F && used.TryGetValue(f, out var u) && !u.Equals(i)) badFrom = Math.Min(badFrom, f);
-                }
-                evAck = Math.Max(evAck, r.ReadInt32()); int m = r.ReadByte();
-                while (m-- > 0) { int e = r.ReadInt32(); long k = r.ReadInt32() * 10000L; k += r.ReadUInt16(); var b = r.ReadBytes(r.ReadUInt16()); if (e < evHave || Host) continue; early[e] = new Entry { Key = k, D = b }; }
-                while (early.TryGetValue(evHave, out var en)) { early.Remove(evHave++); GotEvent(en.Key, en.D); }
+                int s = r.ReadInt32(), n = r.ReadByte(); bool ok = p < Players && p != Me && (!Host || p == k.Who);
+                for (int f = s; f < s + n; f++) { var i = new Inp { X = r.ReadSByte(), Y = r.ReadSByte(), B = r.ReadByte() }; if (ok) Got(p, f, i); }
             }
+            int ea = r.ReadInt32(); while (k.EvAck < ea) k.Sent.Remove(k.EvAck++); int m = r.ReadByte();
+            while (m-- > 0) { int e = r.ReadInt32(); long key = r.ReadInt32() * 10000L; key += r.ReadUInt16(); var b = r.ReadBytes(r.ReadUInt16()); if (e < evHave || Host) continue; early[e] = new Entry { Key = key, D = b }; }
+            while (early.TryGetValue(evHave, out var en)) { early.Remove(evHave++); GotEvent(en.Key, en.D); }
         }
     }
     // After our match is over the other PC may still need our last inputs, so keep sending them briefly.
     static Session closing; static double closeAt;
-    public static void Linger() { if (closing == null) return; closing.Receive(); closing.SendInputs(); if (closing.clock.Elapsed.TotalSeconds > closeAt) { closing.net.Close(); closing = null; } }
-    public static void StopLinger() { if (closing != null) { closing.net.Close(); closing = null; } }
+    public static void Linger() { if (closing == null) return; closing.Receive(); closing.SendInputs(); if (closing.clock.Elapsed.TotalSeconds > closeAt) { closing.CloseNet(); closing = null; } }
+    public static void StopLinger() { if (closing != null) { closing.CloseNet(); closing = null; } }
+    void CloseNet() { foreach (var k in links) k.Net.Close(); foreach (var t in Direct.Values) t.Close(); }
+    public bool Over => over;
+    // Runs after Cur is cleared, so that a failure here can never leave the game thinking a match is still on.
+    public static void Close(Session s) { try { s.End(); } catch (Exception e) { UnityEngine.Debug.LogError(e); Snapshot.ExtraRoots.Clear(); Sim.Reset(); Fx.Reset(); Sim.Active = false; } }
     public void End()
     {
-        StopLinger(); if (Started) { closing = this; closeAt = clock.Elapsed.TotalSeconds + 2; } else net.Close();
+        if (Room && !over) for (int i = 0; i < 3; i++) Send(new[] { (byte)'Q', (byte)token, (byte)(token >> 8) });
+        StopLinger(); if (Started) { closing = this; closeAt = clock.Elapsed.TotalSeconds + 2; } else CloseNet();
         if (madeServer) p2pWorldServer.bjq();
         Fx.Settle(int.MaxValue); Snapshot.ExtraRoots.Clear(); Sim.Reset(); Fx.Reset(); Sim.Active = false; }
 }

@@ -15,7 +15,7 @@ static class Core
         for (int i = 0; i < 4; i++)
         {
             var p = p2pNetEntityManager.bio(i); w.Write((byte)p.CurrentGameState); if (!p.IsBattleAlive && !p.IsBattleDead) continue;
-            var n = p.NumericalComp; w.Write(n.CurrentHp); w.Write(n.CurrentShield); w.Write(n.CurrentSt); w.Write(n.CurrentMp); w.Write(n.CurrentUlt); w.Write(n.CurrentTongQian); w.Write((byte)n.CurrentStState); w.Write((byte)p.RandomComp.Index);
+            var n = p.NumericalComp; w.Write(n.CurrentHp); w.Write(n.CurrentShield); w.Write(n.CurrentSt); w.Write(n.CurrentMp); w.Write(n.CurrentUlt); w.Write(n.CurrentTongQian); w.Write((byte)n.CurrentStState); w.Write((byte)p.RandomComp.Index); w.Write((byte)(p.RivalPawn ? p.RivalPawn.InstanceId : 255));
             Body(w, p.Rigidbody); Body(w, p.Weapon.Rigidbody);
             w.Write(PropId(i)); w.Write((byte)p.PropComp.PropDic.Count);
             foreach (var kv in p.PropComp.PropDic) { w.Write((ushort)kv.Key); w.Write((byte)kv.Value.PropTypeId); var t = kv.Value.transform.position; w.Write(t.x); w.Write(t.y); var rb = kv.Value.GetComponent<Rigidbody2D>(); w.Write(rb != null); if (rb) Body(w, rb); }
@@ -39,6 +39,7 @@ static class Core
             if (sa != (int)a3ftgPawn.GameState.BattleAlive && sa != (int)a3ftgPawn.GameState.BattleDead) continue;
             for (int k = 0; k < 6; k++) { int u = x.ReadInt32(), v = y.ReadInt32(); if (u != v) { res = 1; why += "P" + i + " n" + k + ":" + u + "/" + v + " "; } }
             if (x.ReadInt16() != y.ReadInt16()) { res = 1; why += "P" + i + " st/rand "; }
+            if (x.ReadByte() != y.ReadByte()) { res = 1; why += "P" + i + " target "; }
             for (int k = 0; k < 12; k++) { float u = x.ReadSingle(), v = y.ReadSingle(); if (sa == (int)a3ftgPawn.GameState.BattleDead && k < 6) continue; bool dead = sa == (int)a3ftgPawn.GameState.BattleDead; if (Math.Abs(u - v) > ((k % 6) < 2 ? (dead ? .05f : .003f) : dead ? 1e9f : (k % 6) == 2 ? .3f : .2f)) { res = 1; why += "P" + i + " f" + k + ":" + (u - v).ToString("0.0e0") + " "; } }
             if (x.ReadInt32() != y.ReadInt32()) { res = 1; why += "P" + i + " prop counter "; }
             int c = x.ReadByte(); if (c != y.ReadByte()) { why += "P" + i + " props"; return 2; }
@@ -54,8 +55,8 @@ static class Core
         {
             var p = p2pNetEntityManager.bio(i); int st = x.ReadByte(); if (st != (int)a3ftgPawn.GameState.BattleAlive && st != (int)a3ftgPawn.GameState.BattleDead) continue;
             var n = p.NumericalComp; bool ok = (int)p.CurrentGameState == st;
-            int hp = x.ReadInt32(), sh = x.ReadInt32(), s = x.ReadInt32(), mp = x.ReadInt32(), ul = x.ReadInt32(), tq = x.ReadInt32(); int ss = x.ReadByte(), ri = x.ReadByte();
-            if (ok) { n.CurrentHp = hp; n.CurrentShield = sh; n.CurrentSt = s; n.CurrentMp = mp; n.CurrentUlt = ul; n.CurrentTongQian = tq; n.CurrentStState = (a3ftgPawn.StState)ss; p.RandomComp.cga(ri); }
+            int hp = x.ReadInt32(), sh = x.ReadInt32(), s = x.ReadInt32(), mp = x.ReadInt32(), ul = x.ReadInt32(), tq = x.ReadInt32(); int ss = x.ReadByte(), ri = x.ReadByte(), rv = x.ReadByte();
+            if (ok) { n.CurrentHp = hp; n.CurrentShield = sh; n.CurrentSt = s; n.CurrentMp = mp; n.CurrentUlt = ul; n.CurrentTongQian = tq; n.CurrentStState = (a3ftgPawn.StState)ss; p.RandomComp.cga(ri); if (rv < 4) p.RivalPawn = p2pNetEntityManager.bio(rv); }
             Set(x, ok ? p.Rigidbody : null); Set(x, ok ? p.Weapon.Rigidbody : null);
             int cnt = x.ReadInt32(); if (ok) PropId(i, cnt); int c = x.ReadByte(); var keep = new HashSet<int>();
             for (int k = 0; k < c; k++)
